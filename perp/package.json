@@ -13,6 +13,6 @@
   },
   "dependencies": {
     "@somnia-chain/markets-sdk": "^0.32.1",
-    "viem": "^2.21.0"
+    "viem": "^2.58.10"
   }
 }
