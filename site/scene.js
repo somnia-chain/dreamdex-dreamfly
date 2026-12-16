@@ -421,7 +421,8 @@
     var syms = live && live.markets ? Object.keys(live.markets) : [];
     if (!syms.length) { bookTimer = null; return; }
     bookTimer = true;
-    fetch(api('/orderbooks?depth=10&symbols=' + encodeURIComponent(syms.join(','))))
+    var ctl = new AbortController(), deadline = setTimeout(function () { ctl.abort(); }, 10000);
+    fetch(api('/orderbooks?depth=10&symbols=' + encodeURIComponent(syms.join(','))), { signal: ctl.signal })
       .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
       .then(function (d) {
         (d.orderbooks || []).forEach(function (b) {
@@ -435,7 +436,7 @@
         bookWait = BOOK_MS;
       })
       .catch(function () { bookWait = Math.min(bookWait * 2, 30000); })
-      .then(function () { bookTimer = setTimeout(pollBooks, bookWait); });
+      .then(function () { clearTimeout(deadline); bookTimer = setTimeout(pollBooks, bookWait); });
   }
 
   var mterm = $('mterm'), mterminal = FlyTerminal.create(mterm, { compact: true });

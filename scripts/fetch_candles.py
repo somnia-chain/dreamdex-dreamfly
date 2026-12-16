@@ -69,7 +69,8 @@ def main() -> None:
     a = ap.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
     for sym in a.symbols:
-        path = OUT / f"{sym.replace(':', '_')}_{a.interval}.parquet"
+        tag = "" if a.chain == "somnia" else f"_{a.chain}"
+        path = OUT / f"{sym.replace(':', '_')}{tag}_{a.interval}.parquet"
         df = backfill(sym, a.interval, a.max_pages, a.chain)
         if path.exists():
             df = pd.concat([pd.read_parquet(path), df])

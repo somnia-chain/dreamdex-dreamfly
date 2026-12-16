@@ -28,6 +28,7 @@ API = {"mainnet": "https://mainnet.markets-api.smk.somnia.host/v0",
 SYMBOLS = ["SOMI:USDso", "WETH:USDso", "WBTC:USDso"]
 POLL_S = 1.5
 TRADES_LIMIT = 100
+TRADES_PAGES = 10
 
 
 def get_json(url: str) -> dict:
@@ -40,9 +41,17 @@ def fetch_books(network: str, symbols: list[str], depth: int) -> list[dict]:
     return get_json(f"{API[network]}/orderbooks?{q}")["orderbooks"]
 
 
-def fetch_trades(network: str, limit: int = TRADES_LIMIT) -> list[dict]:
-    """The latest trades on every market, newest first."""
-    return get_json(f"{API[network]}/trades/all?limit={limit}")["trades"]
+def fetch_trades(network: str, seen: set[str] | None = None, pages: int = TRADES_PAGES) -> list[dict]:
+    """The latest trades on every market, newest first, paging back until a trade in `seen` shows up."""
+    out, cursor = [], None
+    for _ in range(pages):
+        q = {"limit": TRADES_LIMIT, **({"cursor": cursor} if cursor else {})}
+        d = get_json(f"{API[network]}/trades/all?{urllib.parse.urlencode(q)}")
+        out += d["trades"]
+        cursor = d.get("nextCursor")
+        if not seen or not cursor or any(t["id"] in seen for t in d["trades"]):
+            break
+    return out
 
 
 class NewTrades:
@@ -52,7 +61,7 @@ class NewTrades:
         self.seen: set[str] | None = None
 
     def __call__(self, trades: list[dict]) -> list[dict]:
-        # ponytail: more than TRADES_LIMIT trades between two polls drops the overflow; page with the cursor if that happens
+        # ponytail: more than TRADES_LIMIT * TRADES_PAGES trades between two polls drops the overflow
         new = [] if self.seen is None else [t for t in trades if t["id"] not in self.seen]
         self.seen = {t["id"] for t in trades}
         return sorted(new, key=lambda t: int(t.get("timestamp", 0)))
@@ -130,7 +139,7 @@ async def record(network: str, symbols: list[str], out_dir: Path, depth: int, po
                 tape.write(row)
 
     async def trades() -> None:
-        for t in new_trades(await asyncio.to_thread(fetch_trades, network)):
+        for t in new_trades(await asyncio.to_thread(fetch_trades, network, new_trades.seen)):
             if t.get("symbol") in symbols and t.get("price") is not None:
                 tape.write({"type": "trade", "symbol": t["symbol"], "timestamp": int(t.get("timestamp", 0)),
                             "price": t["price"], "quantity": t.get("quantity") or t.get("amount"), "side": t.get("side")})

@@ -419,3 +419,31 @@ def test_polled_trades_are_new_once_and_history_is_skipped():
     assert new([t(4, 40), t(3, 30), t(2, 20), t(1, 10)]) == [t(3, 30), t(4, 40)]   # oldest first
     assert new([t(4, 40), t(3, 30), t(2, 20)]) == []                   # repeats are not new
     assert new([t(5, 50), t(4, 40)]) == [t(5, 50)]
+
+
+def test_trades_page_back_until_a_seen_trade(monkeypatch):
+    from flybot.live import recorder
+
+    pages = {None: {"trades": [{"id": "4"}, {"id": "3"}], "nextCursor": "a"},
+             "a": {"trades": [{"id": "2"}, {"id": "1"}], "nextCursor": "b"}}
+    urls = []
+
+    def get(url):
+        urls.append(url)
+        return pages[dict(p.split("=") for p in url.split("?")[1].split("&")).get("cursor")]
+
+    monkeypatch.setattr(recorder, "get_json", get)
+    assert [t["id"] for t in recorder.fetch_trades("mainnet")] == ["4", "3"]           # priming: one page
+    assert [t["id"] for t in recorder.fetch_trades("mainnet", {"2"})] == ["4", "3", "2", "1"]
+    assert len(urls) == 3
+
+
+def test_a_trade_from_before_the_episode_started_does_not_fill_it(tmp_path):
+    params = {"USDC.e:USDso": STABLE}
+    r = Runner("mainnet", ["USDC.e:USDso"], tmp_path, 60, params, Costs(), math.inf, 0)
+    f = r.flies["USDC.e:USDso"]
+    f.eps[0] = PaperEpisode("maker", f.costs, STABLE["maker"])
+    f.eps[0].start(100, 0.9998, 1.0002)
+    f.starts[0] = 100
+    r.on_trades([{"symbol": "USDC.e:USDso", "price": "0.9998", "amount": "1", "side": "sell", "timestamp": 99}])
+    assert not f.eps[0].fills

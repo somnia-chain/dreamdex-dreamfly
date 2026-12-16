@@ -401,8 +401,9 @@ class Runner:
                 continue
             ts = int(t.get("timestamp") or time.time() * 1000)
             price, qty = float(t["price"]), float(t.get("quantity") or t.get("amount") or 0.0)
-            for _i, ep in f.running():
-                ep.on_trade(ts, price, qty, str(t.get("side") or ""))
+            for i, ep in f.running():
+                if ts >= f.starts[i]:          # a print from before the episode started is not its fill
+                    ep.on_trade(ts, price, qty, str(t.get("side") or ""))
 
     def _on_book(self, sym: str) -> None:
         """A book changed: update the touch, let the paper episodes see it, keep the primary slot's orders in step."""
@@ -448,7 +449,7 @@ class Runner:
         new_trades = NewTrades()
 
         async def trades() -> None:
-            new = new_trades(await asyncio.to_thread(fetch_trades, self.network))
+            new = new_trades(await asyncio.to_thread(fetch_trades, self.network, new_trades.seen))
             self.on_trades([t for t in new if t.get("symbol") in self.trade_syms])
 
         def err(e: Exception) -> None:
