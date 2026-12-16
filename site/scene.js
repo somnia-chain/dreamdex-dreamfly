@@ -5,7 +5,7 @@
 
   var ARMS = ['maker', 'grid', 'trend', 'flat'];
   var ARM_COL = { maker: '#8a8aff', grid: '#c9a6ff', trend: '#ffcf6b', flat: '#999999' };
-  var POLL_MS = 5000, TERM_MS = 1000, CANDLE_MS = 15000;
+  var POLL_MS = 5000, TERM_MS = 1000, CANDLE_MS = 15000, BOOK_MS = 1500;
   var N_KC = 2044, RASTER_ROWS = 40;
   var $ = function (id) { return document.getElementById(id); };
   var reduceMotion = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -395,13 +395,17 @@
     });
     return out.slice(-60);
   }
+  function api(path) {  // public markets API; Hideki is a chain on the testnet host
+    var net = live.network, host = net === 'testnet' || net === 'hideki' ? 'testnet' : 'mainnet';
+    var url = 'https://' + host + '.markets-api.smk.somnia.host/v0' + path;
+    return net === 'hideki' ? url + (path.indexOf('?') < 0 ? '?' : '&') + 'chainId=50383' : url;
+  }
   function fetchCandles(sym) {
     if (!live || !live.markets || !live.markets[sym]) return; // only spot has public REST candles
     var c = candles[sym] || (candles[sym] = { list: [], src: 'touch', at: 0 });
     if (Date.now() - c.at < CANDLE_MS) return;
     c.at = Date.now();
-    var api = live.network === 'testnet' ? 'https://stg.api.dreamdex.io' : 'https://api.dreamdex.io';
-    fetch(api + '/v0/markets/' + encodeURIComponent(sym) + '/candles?interval=1m&limit=60')
+    fetch(api('/markets/' + encodeURIComponent(sym) + '/candles?interval=1m&limit=60'))
       .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
       .then(function (d) {
         var l = (d.candles || []).map(function (k) { return { o: num(k.open), h: num(k.high), l: num(k.low), c: num(k.close), v: num(k.volume) }; });
@@ -410,45 +414,29 @@
       .catch(function () { c.src = 'touch'; });
   }
 
-  /* --- real-time touch straight from the public DreamDEX WebSocket (same feed the runner trades on).
+  /* --- live touch: poll the public order books (the same source the runner trades on).
      The runner's snapshot only refreshes once a minute; this keeps the monitor's bid/ask live. */
-  var wsTouch = {}, wsBooks = {}, wsSock = null, wsBackoff = 1000, wsPing = null;
-  function wsBest(sym) {
-    var b = wsBooks[sym]; if (!b) return null;
-    var bb = -Infinity, ba = Infinity, k;
-    for (k in b.bids) if (+k > bb) bb = +k;
-    for (k in b.asks) if (+k < ba) ba = +k;
-    return (isFinite(bb) && isFinite(ba) && ba > bb) ? [bb, ba] : null;
-  }
-  function wsApply(msg) {
-    var sym = msg.symbol, b = wsBooks[sym] || (wsBooks[sym] = { bids: {}, asks: {} });
-    if (msg.type === 'snapshot') { b.bids = {}; b.asks = {}; }
-    ['bids', 'asks'].forEach(function (side) {
-      (msg[side] || []).forEach(function (l) {
-        var q = num(l.quantity);
-        if (q > 0) b[side][l.price] = q; else delete b[side][l.price];
-      });
-    });
-    var t = wsBest(sym);
-    if (t) { wsTouch[sym] = t; pushTouch(sym, t); }
-  }
-  function wsConnect() {
-    if (!live || !live.network) return;
-    var url = live.network === 'testnet' ? 'wss://stg.api.dreamdex.io/v0/ws/public' : 'wss://api.dreamdex.io/v0/ws/public';
-    try { wsSock = new WebSocket(url); } catch (e) { return; }
-    wsSock.onopen = function () {
-      wsBackoff = 1000;
-      wsSock.send(JSON.stringify({ operation: 'subscribe', channel: 'orderbook', params: { symbols: Object.keys(live.markets), depth: 10 } }));
-      wsPing = setInterval(function () { if (wsSock && wsSock.readyState === 1) wsSock.send(JSON.stringify({ operation: 'ping' })); }, 30000);
-    };
-    wsSock.onmessage = function (ev) {
-      var msg; try { msg = JSON.parse(ev.data); } catch (e) { return; }
-      if (msg.channel === 'orderbook' && (msg.type === 'snapshot' || msg.type === 'update')) wsApply(msg);
-    };
-    wsSock.onclose = wsSock.onerror = function () {
-      clearInterval(wsPing); wsSock = null; wsBooks = {};  // cold start on reconnect: never merge
-      setTimeout(wsConnect, wsBackoff); wsBackoff = Math.min(wsBackoff * 2, 30000);
-    };
+  var bookTouch = {}, bookTimer = null, bookWait = BOOK_MS;
+  function pollBooks() {
+    var syms = live && live.markets ? Object.keys(live.markets) : [];
+    if (!syms.length) { bookTimer = null; return; }
+    bookTimer = true;
+    var ctl = new AbortController(), deadline = setTimeout(function () { ctl.abort(); }, 10000);
+    fetch(api('/orderbooks?depth=10&symbols=' + encodeURIComponent(syms.join(','))), { signal: ctl.signal })
+      .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+      .then(function (d) {
+        (d.orderbooks || []).forEach(function (b) {
+          var bb = Math.max.apply(null, (b.bids || []).map(function (l) { return num(l.price); }));
+          var ba = Math.min.apply(null, (b.asks || []).map(function (l) { return num(l.price); }));
+          if (!isFinite(bb) || !isFinite(ba) || ba <= bb) return;
+          var old = bookTouch[b.symbol];
+          if (old && old[0] === bb && old[1] === ba) return;
+          bookTouch[b.symbol] = [bb, ba]; pushTouch(b.symbol, [bb, ba]);
+        });
+        bookWait = BOOK_MS;
+      })
+      .catch(function () { bookWait = Math.min(bookWait * 2, 30000); })
+      .then(function () { clearTimeout(deadline); bookTimer = setTimeout(pollBooks, bookWait); });
   }
 
   var mterm = $('mterm'), mterminal = FlyTerminal.create(mterm, { compact: true });
@@ -459,7 +447,7 @@
     var eps = episodes[selected] || [];
     var list = kind === 'perp' ? (mk.series || []) : useApi ? c.list : candlesFromTouch(selected);
     var touch = kind === 'perp' ? (mk.last && mk.last.best_bid != null ? [mk.last.best_bid, mk.last.best_ask] : null)
-      : wsTouch[selected] || (live.touch || {})[selected];
+      : bookTouch[selected] || (live.touch || {})[selected];
     var st = {
       symbol: selected, symbols: Object.keys(live.all), kind: kind,
       network: kind === 'perp' ? 'testnet perps' : kind === 'ec' ? live.network + ' up/down' : live.network,
@@ -664,7 +652,7 @@
         if (d.ec) live.all.EC = d.ec;
         var names = Object.keys(live.all), first = !selected;
         if (!selected || !live.all[selected]) selected = names[0];
-        if (!wsSock) wsConnect();
+        if (!bookTimer) pollBooks();
         ingest();
         buildTabs(); setBadge();
         fetchCandles(selected);

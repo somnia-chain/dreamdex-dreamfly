@@ -4,7 +4,7 @@ DreamFly runs a small model of a fly's mushroom body. It looks at the market, pi
 strategies for the next hour, and learns from the result. You can watch it on a dashboard, let it write down the
 orders it would place (dry run), or let it place real spot orders.
 
-You do not need to know the DreamDEX protocol. The protocol is documented at https://docs.dreamdex.io.
+You do not need to know the DreamDEX protocol. The protocol is documented at https://app.somniax.io/docs.
 
 ## What you need
 

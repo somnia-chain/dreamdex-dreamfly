@@ -17,7 +17,7 @@
 </p>
 
 A fruit fly's learning circuit chooses which risk-bounded trading strategy runs on
-[DreamDEX](https://docs.dreamdex.io). The circuit is the mushroom body, wired from the Male CNS v1.0 connectome.
+[DreamDEX](https://app.somniax.io/docs). The circuit is the mushroom body, wired from the Male CNS v1.0 connectome.
 This kit gives you the model, a dry-run and live spot order path built on the DreamDEX bot kit's client, a
 dashboard where you watch your fly trade, and a container you can deploy on Railway.
 
@@ -74,7 +74,7 @@ Each instrument has its own fly with its own weights. They do not share learning
 
 | Instrument | Venue data | Flies | Strategies | Orders |
 |---|---|---|---|---|
-| Spot (SOMI, WBTC, WETH; STT on Hideki) | public REST and WebSocket; on Hideki the markets SDK | one per market | maker, grid, trend, flat | dry run or live |
+| Spot (SOMI, WBTC, WETH; STT on Hideki) | public markets API (polled); on Hideki the markets SDK | one per market | maker, grid, trend, flat | dry run or live |
 | Perpetuals (all markets, or a list) | Shannon or Hideki testnet, read-only recorder | one per market | p_maker, p_trend, p_carry, flat | dry run or live |
 | Event contracts (BTC and ETH Up/Down, 5 m to 1 h) | the run's network (all three), read-only recorder | one for all windows | ec_late, ec_sharp, flat | dry run or live |
 
