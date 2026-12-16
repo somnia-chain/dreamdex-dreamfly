@@ -299,22 +299,19 @@ def test_a_market_can_carry_its_own_measured_cost(tmp_path):
 def test_trades_reach_the_running_episodes_of_their_market(tmp_path):
     params = {"USDC.e:USDso": STABLE}
     r = Runner("mainnet", ["USDC.e:USDso", "SOMI:USDso"], tmp_path, 60, params, Costs(), math.inf, 0)
-    assert r.trade_syms == ["USDC.e:USDso"]                       # only the market that fills from prints subscribes
+    assert r.trade_syms == ["USDC.e:USDso"]                       # only the market that fills from prints polls trades
     f = r.flies["USDC.e:USDso"]
     f.eps[0] = PaperEpisode("maker", f.costs, STABLE["maker"])
     f.eps[0].start(0, 0.9998, 1.0002)
     sell = {"symbol": "USDC.e:USDso", "price": "0.9998", "quantity": "8.8", "side": "sell", "timestamp": 5}
-    r.on_trades({"channel": "trades", "type": "snapshot", "trades": [sell]})
-    assert not f.eps[0].fills                                      # the snapshot on subscribing is history
-    r.on_trades({"channel": "trades", "type": "update", "trades": [sell]})
+    r.on_trades([sell])
     assert len(f.eps[0].fills) == 1 and f.eps[0].inv == pytest.approx(8.8)
-    live = {"channel": "trades", "type": "update", "symbol": "USDC.e:USDso",          # the real message: symbol on the message, one trade
-            "trade": {"id": "1791023332406-0", "price": "0.9998", "quantity": "2", "side": "sell", "timestamp": 6}}
-    r.on_trades(live)
+    api = {"id": "1_4", "symbol": "USDC.e:USDso", "price": "0.9998", "amount": "2", "side": "sell", "timestamp": 6}
+    r.on_trades([api])                                             # the API names the size `amount`
     assert len(f.eps[0].fills) == 2 and f.eps[0].inv == pytest.approx(10.8)
-    r.on_trades({**live, "symbol": "SOMI:USDso"})                  # another market, no episode running
-    r.on_trades({"channel": "trades", "type": "update", "trades": [{"symbol": "NOPE:USDso", "price": "1", "quantity": "1", "side": "buy"}]})
-    r.on_trades({"channel": "trades", "type": "update", "trades": [{"symbol": "USDC.e:USDso", "price": None}]})
+    r.on_trades([{**api, "symbol": "SOMI:USDso"}])                 # another market, no episode running
+    r.on_trades([{"symbol": "NOPE:USDso", "price": "1", "quantity": "1", "side": "buy"}])
+    r.on_trades([{"symbol": "USDC.e:USDso", "price": None}])
     assert len(f.eps[0].fills) == 2
 
 
@@ -411,3 +408,14 @@ def test_perp_flies_on_the_delta_brain_start_from_the_bundled_perps_brain(tmp_pa
                  perp_tape=tapes, perp_symbols=["all"], settings=None, perp_prefix="hideki_perp_")
     off.feed_tapes()
     assert off.perp_exec is None and all(p.mirror is None for p in off.perps.values())
+
+
+def test_polled_trades_are_new_once_and_history_is_skipped():
+    from flybot.live.recorder import NewTrades
+
+    new = NewTrades()
+    t = lambda i, ts: {"id": str(i), "timestamp": ts}  # noqa: E731
+    assert new([t(2, 20), t(1, 10)]) == []                             # first poll: history only
+    assert new([t(4, 40), t(3, 30), t(2, 20), t(1, 10)]) == [t(3, 30), t(4, 40)]   # oldest first
+    assert new([t(4, 40), t(3, 30), t(2, 20)]) == []                   # repeats are not new
+    assert new([t(5, 50), t(4, 40)]) == [t(5, 50)]

@@ -3,7 +3,7 @@ live data (book-level paper fills for spot, minute-level for perps, last-seconds
 contracts), the episode's P&L teaches the fly. With settings (DRY_RUN=false) the spot and perp order
 mirrors send real orders that follow the paper episodes; otherwise nothing is ever sent.
 
-Spot: WS order book + REST candles, one fly per market. Perps and event contracts: one fly per perp
+Spot: polled order book (and trades) + REST candles, one fly per market. Perps and event contracts: one fly per perp
 market and one for all EC windows, fed by the recorders' tapes (see perp/*.mjs). State is persisted
 after every episode to <state>/<name>/ and reloaded on start. Every decision and episode goes to
 JSONL; <state>/live.json is the snapshot the page reads.
@@ -28,7 +28,6 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import websockets
 
 from ..arms import ARM_NAMES, ARMS, Costs
 from ..ec import ECCosts
@@ -45,11 +44,10 @@ from .perp_execution import PerpMirror, build_perp_executor
 from .spot_sdk import SDK_SPOT_NETWORKS, NodeSpotExecutor
 from .paper import PaperEpisode
 from .perp_live import PerpFly
-from .recorder import WS, Book
+from .recorder import API, POLL_S, Book, NewTrades, fetch_books, fetch_trades, poll
 from .settings import NETWORKS, PERP_TAPE_PREFIX, Settings, SettingsError
 from .tape import Tail
 
-REST = {"mainnet": "https://api.dreamdex.io", "testnet": "https://stg.api.dreamdex.io"}
 ROOT = Path(__file__).resolve().parents[2]
 PERP_WARM = ROOT / "config" / "warm_delta_perp"     # one perps delta brain, paper-trained on DreamDEX perps, for every market
 PERP_SYMBOLS = ["all"]      # every perp market the recorder tape carries; or name them
@@ -58,7 +56,7 @@ BOOK_POLL_S = 3             # how often the SDK sidecar's books are read where t
 
 
 def fetch_candles(base: str, symbol: str, limit: int = 300) -> pd.DataFrame:
-    url = f"{base}/v0/markets/{urllib.parse.quote(symbol)}/candles?interval=1m&limit={limit}"
+    url = f"{base}/markets/{urllib.parse.quote(symbol)}/candles?interval=1m&limit={limit}"
     with urllib.request.urlopen(url, timeout=20) as r:
         rows = json.load(r)["candles"]
     if not rows:
@@ -271,13 +269,14 @@ class Runner:
                  costs: Costs, daily_loss_stop: float, seed: int, perp_tape: Path | None = None,
                  perp_symbols: list[str] | None = None, perp_costs: PerpCosts | None = None,
                  ec_tape: Path | None = None, ec_costs: ECCosts | None = None, settings: Settings | None = None,
-                 slots: int = 1, brain: str = "mb", perp_prefix: str = PERP_TAPE_PREFIX, ec_prefix: str = ""):
-        self.network, self.symbols, self.state = network, symbols, state
+                 slots: int = 1, brain: str = "mb", perp_prefix: str = PERP_TAPE_PREFIX, ec_prefix: str = "",
+                 poll_s: float = POLL_S):
+        self.network, self.symbols, self.state, self.poll_s = network, symbols, state, poll_s
         self.episode_min, self.daily_loss_stop = episode_min, daily_loss_stop
         graph = load_graph(ROOT / "data" / "mb")
         self.flies = {s: MarketFly(s, graph, state, costs, params.get(s, {}), seed, episode_min, slots, brain) for s in symbols}
         self.books = {s: Book() for s in symbols}
-        # markets whose paper fills come from real trade prints (stable pairs): we subscribe to their trades channel
+        # markets whose paper fills come from real trade prints (stable pairs): trades are polled only for them
         self.trade_syms = sorted(s for s in symbols if params.get(s, {}).get("maker", {}).get("trade_fills"))
         self.touch: dict[str, tuple[float, float]] = {}
         self.stop = asyncio.Event()
@@ -394,14 +393,10 @@ class Runner:
         tmp.write_text(json.dumps(snap, default=str))
         tmp.replace(self.state / "live.json")
 
-    def on_trades(self, msg: dict) -> None:
-        """A trades channel message: hand each real trade to the running episodes of its market. Only live updates
-        count; the snapshot sent on subscribing is history."""
-        if msg.get("type") != "update":
-            return
-        items = msg.get("trades") or ([msg["trade"]] if isinstance(msg.get("trade"), dict) else [msg])
-        for t in items:
-            f = self.flies.get(t.get("symbol") or msg.get("symbol"))
+    def on_trades(self, trades: list[dict]) -> None:
+        """New trades (already de-duplicated): hand each to the running episodes of its market."""
+        for t in trades:
+            f = self.flies.get(t.get("symbol"))
             if f is None or t.get("price") is None:
                 continue
             ts = int(t.get("timestamp") or time.time() * 1000)
@@ -443,46 +438,26 @@ class Runner:
         if self.spot_feed is not None:
             await self.poll_books()
             return
-        backoff = 1.0
-        while not self.stop.is_set():
-            for b in self.books.values():
-                b.__init__()
-            try:
-                async with websockets.connect(WS[self.network], ping_interval=None, max_size=2**22) as ws:
-                    await ws.send(json.dumps({"operation": "subscribe", "channel": "orderbook",
-                                              "params": {"symbols": self.symbols, "depth": 5}}))
-                    if self.trade_syms:
-                        await ws.send(json.dumps({"operation": "subscribe", "channel": "trades",
-                                                  "params": {"symbols": self.trade_syms, "limit": 1}}))
-                    backoff = 1.0
 
-                    async def pinger() -> None:
-                        while True:
-                            await asyncio.sleep(30)
-                            await ws.send(json.dumps({"operation": "ping"}))
+        async def books() -> None:
+            for msg in await asyncio.to_thread(fetch_books, self.network, self.symbols, 5):
+                if msg.get("symbol") in self.books:
+                    self.books[msg["symbol"]].snapshot(msg)
+                    self._on_book(msg["symbol"])
 
-                    pt = asyncio.create_task(pinger())
-                    try:
-                        while not self.stop.is_set():
-                            msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=90))
-                            if msg.get("type") == "shutdown":
-                                break
-                            if msg.get("channel") == "trades":
-                                self.on_trades(msg)
-                                continue
-                            if msg.get("channel") != "orderbook" or msg.get("type") not in ("snapshot", "update"):
-                                continue
-                            sym = msg["symbol"]
-                            (self.books[sym].snapshot if msg["type"] == "snapshot" else self.books[sym].update)(msg)
-                            self._on_book(sym)
-                    finally:
-                        pt.cancel()
-            except asyncio.CancelledError:
-                break
-            except Exception as e:  # noqa: BLE001
-                print(f"book: {str(e)[:120]}", file=sys.stderr, flush=True)
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 2, 60.0)
+        new_trades = NewTrades()
+
+        async def trades() -> None:
+            new = new_trades(await asyncio.to_thread(fetch_trades, self.network))
+            self.on_trades([t for t in new if t.get("symbol") in self.trade_syms])
+
+        def err(e: Exception) -> None:
+            print(f"book: {str(e)[:120]}", file=sys.stderr, flush=True)
+
+        tasks = [poll(books, self.poll_s, self.stop, err)]
+        if self.trade_syms:
+            tasks.append(poll(trades, self.poll_s, self.stop, err))
+        await asyncio.gather(*tasks)
 
     @staticmethod
     def _sync_done(done: asyncio.Future, f: MarketFly) -> None:
@@ -495,7 +470,7 @@ class Runner:
 
     async def minute_task(self) -> None:
         """Once a minute: refresh candles, re-centre makers, run episode boundaries."""
-        base = REST.get(self.network, "")      # a perps-only run (Hideki) has no spot API; the loop still writes live.json
+        base = API.get(self.network, "")      # a perps-only run (Hideki) has no spot API; the loop still writes live.json
         while not self.stop.is_set():
             now = int(time.time() * 1000)
             for sym, f in self.flies.items():
@@ -651,6 +626,7 @@ def main() -> None:
     ap.add_argument("--daily-loss-stop", type=float, default=None,
                     help="force the spot flies flat after this daily loss (USDso). Default: 50 with live orders, none otherwise")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--poll-s", type=float, default=POLL_S, help="seconds between order book and trade polls")
     ap.add_argument("--brain", default=None, choices=list(BRAINS), help="learning readout for the spot flies; default BRAIN from the environment or delta")
     ap.add_argument("--perp-tape", default="", help="dir with the perp tape (<prefix>*.jsonl) from perp/recorder.mjs; enables perps")
     ap.add_argument("--perp-prefix", default=PERP_TAPE_PREFIX, help="tape file prefix of the perp network being recorded")
@@ -683,7 +659,8 @@ def main() -> None:
                perp_costs=PerpCosts(stake=a.stake, leverage=a.perp_leverage),
                ec_tape=Path(a.ec_tape) if a.ec_tape else None, ec_costs=ECCosts(stake=a.ec_stake),
                settings=None if a.no_orders else settings, slots=a.slots or settings.concurrent_episodes,
-               brain=a.brain or settings.brain, perp_prefix=a.perp_prefix, ec_prefix=a.ec_prefix)
+               brain=a.brain or settings.brain, perp_prefix=a.perp_prefix, ec_prefix=a.ec_prefix,
+               poll_s=a.poll_s)
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     for sig in (signal.SIGINT, signal.SIGTERM):

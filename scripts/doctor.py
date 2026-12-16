@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT))
 
 from flybot.live.settings import Settings, SettingsError  # noqa: E402
 
-REST = {"mainnet": "https://api.dreamdex.io", "testnet": "https://stg.api.dreamdex.io"}
+from flybot.live.recorder import API as REST  # noqa: E402
 ok_n = bad_n = 0
 
 
@@ -57,7 +57,7 @@ def main() -> None:
     print("DreamDEX")
     if s.network in REST:
         try:
-            with urllib.request.urlopen(REST[s.network] + "/v0/markets", timeout=15) as r:
+            with urllib.request.urlopen(REST[s.network] + "/markets", timeout=15) as r:
                 body = json.load(r)
                 listed = {m.get("symbol") for m in (body["markets"] if isinstance(body, dict) else body)}
             check(True, f"{s.network} API answers, {len(listed)} markets")

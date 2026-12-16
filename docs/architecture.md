@@ -1,7 +1,7 @@
 # Architecture
 
 ```
- DreamDEX public WebSocket --> book touch ------------------+
+ DreamDEX polled order book --> book touch ----------------+
  DreamDEX REST candles --> features (8 numbers) --+         |
                                                   v         v
                           +------------- fly (one per market) -------------+

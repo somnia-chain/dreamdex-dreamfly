@@ -17,15 +17,19 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "data" / "candles"
-BASE = "https://api.dreamdex.io/v0/markets"
+API = {"mainnet": "https://mainnet.markets-api.smk.somnia.host/v0", "testnet": "https://testnet.markets-api.smk.somnia.host/v0"}
+CHAIN = {"somnia": ("mainnet", None), "tokyo": ("mainnet", 50321), "shannon": ("testnet", None), "hideki": ("testnet", 50383)}
 SYMBOLS = ("WETH:USDso", "WBTC:USDso", "SOMI:USDso")
 
 
-def fetch_page(symbol: str, interval: str, end_ms: int | None) -> list[dict]:
+def fetch_page(symbol: str, interval: str, end_ms: int | None, chain: str = "somnia") -> list[dict]:
+    net, chain_id = CHAIN[chain]
     q = {"interval": interval, "limit": 1000}
+    if chain_id:
+        q["chainId"] = chain_id
     if end_ms is not None:
         q["endTime"] = end_ms
-    url = f"{BASE}/{urllib.parse.quote(symbol)}/candles?{urllib.parse.urlencode(q)}"
+    url = f"{API[net]}/markets/{urllib.parse.quote(symbol)}/candles?{urllib.parse.urlencode(q)}"
     for attempt in range(5):
         try:
             with urllib.request.urlopen(url, timeout=30) as r:
@@ -36,11 +40,11 @@ def fetch_page(symbol: str, interval: str, end_ms: int | None) -> list[dict]:
     raise RuntimeError(f"gave up on {url}")
 
 
-def backfill(symbol: str, interval: str, max_pages: int) -> pd.DataFrame:
+def backfill(symbol: str, interval: str, max_pages: int, chain: str = "somnia") -> pd.DataFrame:
     rows: list[dict] = []
     end: int | None = None
     for _ in range(max_pages):
-        page = fetch_page(symbol, interval, end)
+        page = fetch_page(symbol, interval, end, chain)
         if not page:
             break
         rows.extend(page)
@@ -61,11 +65,12 @@ def main() -> None:
     ap.add_argument("--interval", default="1m")
     ap.add_argument("--symbols", nargs="*", default=SYMBOLS)
     ap.add_argument("--max-pages", type=int, default=200)
+    ap.add_argument("--chain", default="somnia", choices=list(CHAIN))
     a = ap.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
     for sym in a.symbols:
         path = OUT / f"{sym.replace(':', '_')}_{a.interval}.parquet"
-        df = backfill(sym, a.interval, a.max_pages)
+        df = backfill(sym, a.interval, a.max_pages, a.chain)
         if path.exists():
             df = pd.concat([pd.read_parquet(path), df])
         df = df.drop_duplicates("timestamp").sort_values("timestamp").reset_index(drop=True)

@@ -16,7 +16,6 @@ dependencies = [
     "pandas>=3.0",
     "pyarrow>=25.0",
     "python-dotenv>=1.0",
-    "websockets>=13",
 ]
 
 [project.optional-dependencies]
